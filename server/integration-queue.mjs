@@ -12,6 +12,14 @@ export function applyIntegrationMigrations(db){
 }
 export const sourceTables={ESTADOS:'web_state_commands',COMERCIAL:'web_commercial_commands',SUSCRIPCIONES:'web_subscription_commands'};
 const keys={ESTADOS:['command_id','motivo','administrador'],COMERCIAL:['command_id','motivo','administrador','version_condiciones','plan_codigo','limite_sucursales','limite_usuarios','multisucursal'],SUSCRIPCIONES:['command_id','motivo','administrador','suscripcion_id','version_esperada','version_condiciones','fecha_inicio','fecha_autorizada','meses']};
+function queuedKeysMatch(origin,queued,original){
+ // Some PostgreSQL outbox versions append capabilities:null even when absent
+ // from the command. Accept only that empty metadata, never capabilities values
+ // or unexpected fields in the original command.
+ return Object.keys(queued).every(k=>keys[origin].includes(k)||
+  origin==='COMERCIAL'&&k==='capabilities'&&queued[k]===null&&
+  original&&typeof original==='object'&&!Object.hasOwn(original,k));
+}
 export function safePayload(origin,row){
  const p=origin==='ESTADOS'?row:JSON.parse(row.payload_json);return Object.fromEntries(keys[origin].map(k=>[k,k==='multisucursal'&&p[k]!=null?!!p[k]:p[k]??null]));
 }
@@ -48,7 +56,7 @@ export function claimDispatch(db,command,{now=Date.now(),owner=context.getStore(
  if(!manual&&r.proximo_reintento!=null&&r.proximo_reintento>now)throw fail('COMANDO_PENDIENTE','Todavía no corresponde reintentar.');
  const source=db.prepare('SELECT * FROM '+sourceTables[r.origen]+' WHERE command_id=?').get(command);
  const normalized=p=>Object.fromEntries(keys[r.origen].map(k=>[k,k==='multisucursal'&&p[k]!=null?!!p[k]:p[k]??null]));
- let intact=false;try{const raw=JSON.parse(r.payload_seguro),original=r.origen==='ESTADOS'?null:JSON.parse(source?.payload_json||'null');intact=!!source&&source.empresa_id===r.empresa_id&&source.accion===r.tipo_accion&&raw&&typeof raw==='object'&&!Array.isArray(raw)&&Object.keys(raw).every(k=>keys[r.origen].includes(k))&&(r.origen==='ESTADOS'||original&&typeof original==='object'&&!Array.isArray(original)&&Object.keys(original).every(k=>keys[r.origen].includes(k)))&&JSON.stringify(normalized(raw))===JSON.stringify(safePayload(r.origen,source));}catch{intact=false;}
+ let intact=false;try{const raw=JSON.parse(r.payload_seguro),original=r.origen==='ESTADOS'?null:JSON.parse(source?.payload_json||'null');intact=!!source&&source.empresa_id===r.empresa_id&&source.accion===r.tipo_accion&&raw&&typeof raw==='object'&&!Array.isArray(raw)&&queuedKeysMatch(r.origen,raw,original)&&(r.origen==='ESTADOS'||original&&typeof original==='object'&&!Array.isArray(original)&&Object.keys(original).every(k=>keys[r.origen].includes(k)))&&JSON.stringify(normalized(raw))===JSON.stringify(safePayload(r.origen,source));}catch{intact=false;}
  if(!intact){db.prepare("UPDATE integration_queue SET estado='ERROR',retryable=0,ultimo_error='PAYLOAD_NO_COINCIDE',proximo_reintento=NULL,updated_at=CURRENT_TIMESTAMP WHERE command_id=?").run(command);operationalLog(db,{command,company:r.empresa_id,action:r.tipo_accion,state:'ERROR',result:'ERROR',error:'PAYLOAD_NO_COINCIDE'});return {blocked:true};}
  db.prepare("UPDATE integration_queue SET lease_owner=?,lease_until=?,estado=?,intentos=intentos+1,proximo_reintento=NULL,updated_at=CURRENT_TIMESTAMP WHERE command_id=?").run(owner,now+120000,r.estado==='SOLICITADO'?'PENDIENTE':'REINTENTO',command);
  return {command,owner,owned:true,started:now};
