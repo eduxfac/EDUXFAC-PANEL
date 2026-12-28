@@ -2,6 +2,7 @@ import {claimDispatch,finishDispatch,hasIntegrationSchema,safeError} from './int
 import {randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {createWebApiClient} from './web-api-client.mjs';
+import {renewalPreview,subscriptionErrorMessage} from './subscription-preview.mjs';
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const states=['PENDIENTE','ACTIVA','VENCIDA','SUSPENDIDA','CANCELADA'];
 const fail=(status,message,code='SUSCRIPCION_INVALIDA')=>Object.assign(new Error(message),{status,code});
@@ -75,7 +76,7 @@ export function createWebSubscriptionsService({db,transaction,webApiClient}){
   }catch(e){
    const code=hasIntegrationSchema(db)?safeError(e):e.status&&/^[A-Z0-9_]{1,80}$/.test(e.code||'')?e.code:'COMUNICACION_SIN_CONFIRMAR',b=JSON.parse(c.payload_json);
    transaction(()=>{db.prepare("UPDATE web_subscription_commands SET resultado='ERROR',retryable=?,error=?,updated_at=CURRENT_TIMESTAMP WHERE command_id=?").run(e.status>=400&&e.status<500?0:1,code,c.command_id);history(c.empresa_id,{suscripcion_id:b.suscripcion_id,estado:null},c.accion,c.command_id,b.administrador,b.motivo,{},b.meses||0,'ERROR');});
-   return {status:e.status===409?409:502,data:{error:'WEB no confirmó la suscripción. Conserva el comando y reintenta cuando corresponda.',code,command_id:c.command_id,...view(c.empresa_id)}};
+   return {status:e.status===409?409:502,data:{error:subscriptionErrorMessage(code,e.message),code,retryable:!(e.status>=400&&e.status<500),command_id:c.command_id,...view(c.empresa_id)}};
   }
   }finally{finishDispatch(db,queueLease);}
  }
@@ -133,10 +134,15 @@ export function createWebSubscriptionsService({db,transaction,webApiClient}){
     const rows=db.prepare('SELECT s.*,w.razon_social,coalesce(w.estado_local,w.estado) estado_empresa,c.name cliente_nombre,p.codigo plan_codigo FROM web_subscriptions s JOIN web_empresas w ON w.id=s.empresa_id JOIN clients c ON c.id=w.cliente_id JOIN web_planes p ON p.id=s.plan_id ORDER BY s.fecha_vencimiento,s.empresa_id').all().map(s=>subscriptionDisplay(s)).filter(s=>(!q||(s.cliente_nombre+' '+s.razon_social).toLowerCase().includes(q))&&(!filter||(filter==='POR_VENCER'?s.estado_efectivo==='ACTIVA'&&s.dias_restantes<=windowDays:s.estado_efectivo===filter)));
     return {status:200,data:{rows,total:rows.length}};
    }
-   const m=route.match(/^\/api\/web\/suscripciones\/([a-f0-9-]+)(?:\/(crear|renovar|pago|consultar|reintentar))?$/i);
+   const m=route.match(/^\/api\/web\/suscripciones\/([a-f0-9-]+)(?:\/(crear|renovar|pago|consultar|reintentar|previsualizar))?$/i);
    if(!m)return {status:404,data:{error:'Operación de suscripción no disponible.'}};
    const id=m[1];company(id);
    if(method==='GET'&&!m[2])return {status:200,data:view(id)};
+   if(method==='GET'&&m[2]==='previsualizar'){
+    const s=local(id);if(!s)throw fail(409,'Primero confirma la suscripción.');
+    if(Object.keys(query).some(k=>k!=='meses'))throw fail(400,'La fecha de renovación se toma automáticamente de Perú.');
+    return {status:200,data:renewalPreview(s,Number(query.meses||1))};
+   }
    if(method==='POST'){
     if(m[2]==='crear'||m[2]==='renovar')return await change(id,body,actor,m[2]==='crear');
     if(m[2]==='pago')return payment(id,body,actor);
