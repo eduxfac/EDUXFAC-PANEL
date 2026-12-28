@@ -1,6 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {createWebApiClient} from './web-api-client.mjs';
 import {workerConfiguration} from './integration-config.mjs';
+import {historicalRenewalRejectionSql,unresolvedIntegrationCommandSql} from './integration-status.mjs';
 import {hasIntegrationSchema,captureLegacyCommands,sourceTables,claimDispatch,finishDispatch,withQueueLease,safeError,operationalLog} from './integration-queue.mjs';
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const fail=(status,code,message)=>Object.assign(new Error(message),{status,code});
@@ -12,8 +13,9 @@ export function createIntegrationOperations({db,transaction,webApiClient,stateSe
  if(hasIntegrationSchema(db))db.prepare("UPDATE integration_settings SET value=? WHERE key='max_intentos'").run(config.maxAttempts);
  if(hasIntegrationSchema(db))captureLegacyCommands(db,clock());
  const company=id=>{if(!uuid.test(String(id)))throw fail(400,'EMPRESA_INVALIDA','Empresa inválida.');const c=db.prepare('SELECT w.*,c.name cliente_nombre FROM web_empresas w JOIN clients c ON c.id=w.cliente_id WHERE w.id=?').get(id);if(!c)throw fail(404,'EMPRESA_NO_EXISTE','Empresa no encontrada.');return c;};
- const queuePublic=q=>{const {payload_seguro,lease_owner,lease_until,...r}=q;return {...r,ultimo_error:q.ultimo_error?safeError(q.ultimo_error):null,proximo_reintento:q.proximo_reintento?new Date(q.proximo_reintento).toISOString():null,agotado:q.estado==='ERROR'&&q.intentos>=q.max_intentos};};
- const queue=()=>{captureLegacyCommands(db,clock());return db.prepare('SELECT q.*,w.razon_social FROM integration_queue q JOIN web_empresas w ON w.id=q.empresa_id ORDER BY q.updated_at DESC,q.command_id').all();};
+ const queuePublic=q=>{const {payload_seguro,lease_owner,lease_until,...r}=q;return {...r,rechazo_historico:!!q.rechazo_historico,ultimo_error:q.ultimo_error?safeError(q.ultimo_error):null,proximo_reintento:q.proximo_reintento?new Date(q.proximo_reintento).toISOString():null,agotado:!q.rechazo_historico&&q.estado==='ERROR'&&q.intentos>=q.max_intentos};};
+ const queue=()=>{captureLegacyCommands(db,clock());return db.prepare('SELECT q.*,w.razon_social,CASE WHEN '+historicalRenewalRejectionSql('q')+' THEN 1 ELSE 0 END rechazo_historico FROM integration_queue q JOIN web_empresas w ON w.id=q.empresa_id ORDER BY q.updated_at DESC,q.command_id').all();};
+ const currentCommand=(commands,id)=>{const unresolved=commands.filter(q=>q.empresa_id===id&&!q.rechazo_historico&&!['APLICADO','CANCELADO'].includes(q.estado));return unresolved.find(q=>q.estado==='ERROR'&&(!q.retryable||q.intentos>=q.max_intentos))||unresolved[0];};
  function localSnapshot(id){
   const c=company(id),a=db.prepare('SELECT * FROM web_company_conditions WHERE empresa_id=?').get(id),s=db.prepare('SELECT * FROM web_subscriptions WHERE empresa_id=?').get(id);
   return {empresa_id:c.empresa_web_id,estado_empresa:c.estado_local||c.estado,auth_version:c.web_auth_version?String(c.web_auth_version):null,plan_codigo:a?.plan_codigo||null,limite_sucursales:a?.limite_sucursales_asignado??null,limite_usuarios:a?.limite_usuarios_asignado??null,multisucursal:!!a?.multisucursal,version_condiciones:a?String(a.version_condiciones):'0',suscripcion_id:s?.id||null,estado_suscripcion:s?.estado||'PENDIENTE',fecha_inicio:instant(s?.fecha_inicio),fecha_vencimiento:instant(s?.fecha_vencimiento),version_suscripcion:s?String(s.version_web):'0'};
@@ -59,13 +61,13 @@ export function createIntegrationOperations({db,transaction,webApiClient,stateSe
   ready();captureLegacyCommands(db,clock());const c=company(id);if(!c.empresa_web_id)throw fail(409,'ALTA_INCOMPLETA','Completa la referencia WEB antes de conciliar.');
   const start=Date.now();let local=localSnapshot(id),web=null,diff=[],state='ERROR',error=null;
   try{
-   let pending=db.prepare("SELECT * FROM integration_queue WHERE empresa_id=? AND estado NOT IN('APLICADO','CANCELADO') ORDER BY created_at LIMIT 1").get(id);
+   let pending=db.prepare('SELECT q.* FROM integration_queue q WHERE q.empresa_id=? AND '+unresolvedIntegrationCommandSql('q')+" ORDER BY CASE WHEN q.estado='ERROR' AND(q.retryable=0 OR q.intentos>=q.max_intentos) THEN 0 ELSE 1 END,q.created_at LIMIT 1").get(id);
    let raw=await remote().operacion(c.empresa_web_id,pending?.command_id),flat=remoteSnapshot(raw,c.empresa_web_id);
    if(pending&&recover&&pending.retryable&&pending.intentos<pending.max_intentos&&(!pending.proximo_reintento||pending.proximo_reintento<=clock())&&(!pending.lease_until||pending.lease_until<=clock())){
     // Consulta y reintento idempotente conservan el comando; no se inventa una corrección.
     await retryCommand(pending.command_id,{manual:false,administrator,reason});
     local=localSnapshot(id);raw=await remote().operacion(c.empresa_web_id,pending.command_id);flat=remoteSnapshot(raw,c.empresa_web_id);
-    pending=db.prepare("SELECT * FROM integration_queue WHERE empresa_id=? AND estado NOT IN('APLICADO','CANCELADO') ORDER BY created_at LIMIT 1").get(id);
+    pending=db.prepare('SELECT q.* FROM integration_queue q WHERE q.empresa_id=? AND '+unresolvedIntegrationCommandSql('q')+" ORDER BY CASE WHEN q.estado='ERROR' AND(q.retryable=0 OR q.intentos>=q.max_intentos) THEN 0 ELSE 1 END,q.created_at LIMIT 1").get(id);
    }
    web=flat;diff=differences(local,web);
    if(!pending&&recover&&knownExpiry(local,web,raw,diff)){
@@ -90,11 +92,11 @@ export function createIntegrationOperations({db,transaction,webApiClient,stateSe
  }
  function summary(){
   ready();const commands=queue(),companies=db.prepare('SELECT w.id,w.razon_social,c.name cliente_nombre,coalesce(w.estado_local,w.estado) estado_panel,w.estado_web,w.ultima_sincronizacion,r.estado sincronizacion,r.diferencias_json,r.web_json,r.checked_at,r.ultimo_error FROM web_empresas w JOIN clients c ON c.id=w.cliente_id LEFT JOIN integration_reconciliation r ON r.empresa_id=w.id ORDER BY w.razon_social').all().map(c=>{
-   const pending=commands.find(q=>q.empresa_id===c.id&&!['APLICADO','CANCELADO'].includes(q.estado));return {...c,estado_web:c.web_json?JSON.parse(c.web_json).estado_empresa:c.estado_web,sincronizacion:pending?(pending.estado==='ERROR'&&(!pending.retryable||pending.intentos>=pending.max_intentos)?'ERROR':'PENDIENTE'):c.sincronizacion||'PENDIENTE',diferencias:c.diferencias_json?JSON.parse(c.diferencias_json):[],ultimo_error:c.ultimo_error?safeError(c.ultimo_error):null};
+   const pending=currentCommand(commands,c.id);return {...c,estado_web:c.web_json?JSON.parse(c.web_json).estado_empresa:c.estado_web,sincronizacion:pending?(pending.estado==='ERROR'&&(!pending.retryable||pending.intentos>=pending.max_intentos)?'ERROR':'PENDIENTE'):c.sincronizacion||'PENDIENTE',diferencias:c.diferencias_json?JSON.parse(c.diferencias_json):[],ultimo_error:c.ultimo_error?safeError(c.ultimo_error):null};
   });
   const expired=db.prepare("SELECT s.empresa_id,w.razon_social FROM web_subscriptions s JOIN web_empresas w ON w.id=s.empresa_id WHERE s.estado='VENCIDA' OR(s.estado='ACTIVA' AND s.fecha_vencimiento<=?)").all(new Date(clock()).toISOString());
   return {health:db.prepare("SELECT * FROM integration_health WHERE id='WEB'").get()||{estado:'SIN_COMPROBAR'},workers:config,comandos:commands.map(queuePublic),empresas:companies,proximos:upcoming({window:30}),vencidas:expired,
-   alertas:{pendientes:commands.filter(q=>['SOLICITADO','PENDIENTE','REINTENTO'].includes(q.estado)||q.estado==='ERROR'&&q.retryable&&q.intentos<q.max_intentos).length,errores:commands.filter(q=>q.estado==='ERROR').length,agotados:commands.filter(q=>q.estado==='ERROR'&&q.intentos>=q.max_intentos).length,desincronizadas:companies.filter(c=>c.sincronizacion==='DESINCRONIZADO').length,proximas:upcoming({window:30}).length,vencidas:expired.length},
+   alertas:{pendientes:commands.filter(q=>['SOLICITADO','PENDIENTE','REINTENTO'].includes(q.estado)||q.estado==='ERROR'&&q.retryable&&q.intentos<q.max_intentos).length,errores:commands.filter(q=>q.estado==='ERROR'&&!q.rechazo_historico).length,agotados:commands.filter(q=>q.estado==='ERROR'&&!q.rechazo_historico&&q.intentos>=q.max_intentos).length,desincronizadas:companies.filter(c=>c.sincronizacion==='DESINCRONIZADO').length,proximas:upcoming({window:30}).length,vencidas:expired.length},
    logs:db.prepare('SELECT * FROM integration_logs ORDER BY id DESC LIMIT 200').all()};
  }
  async function workerCycle(name,interval,fn,{manual=false}={}){
@@ -135,7 +137,7 @@ export function createIntegrationOperations({db,transaction,webApiClient,stateSe
    if(method==='POST'&&route==='/api/web/operacion/conciliar'){if(Object.keys(body).some(k=>k!=='motivo')||typeof body.motivo!=='string'||!body.motivo.trim()||body.motivo.length>500)throw fail(400,'MOTIVO_OBLIGATORIO','Motivo obligatorio.');const rows=db.prepare('SELECT id FROM web_empresas WHERE empresa_web_id IS NOT NULL ORDER BY id LIMIT 200').all(),result=[];for(const c of rows)result.push(await reconcile(c.id,{administrator,reason:body.motivo}));return {status:200,data:{rows:result}};}
    const cmd=route.match(/^\/api\/web\/operacion\/comandos\/([a-f0-9-]+)\/(reintentar|error|cancelar)$/i);
    if(cmd){
-    const r=db.prepare('SELECT * FROM integration_queue WHERE command_id=?').get(cmd[1]);if(!r)throw fail(404,'COMANDO_NO_EXISTE','Comando no encontrado.');
+    const r=db.prepare('SELECT q.*,CASE WHEN '+historicalRenewalRejectionSql('q')+' THEN 1 ELSE 0 END rechazo_historico FROM integration_queue q WHERE command_id=?').get(cmd[1]);if(!r)throw fail(404,'COMANDO_NO_EXISTE','Comando no encontrado.');
     if(method==='GET'&&cmd[2]==='error')return {status:200,data:{comando:queuePublic(r),intentos:db.prepare('SELECT * FROM integration_attempts WHERE command_id=? ORDER BY intento').all(r.command_id)}};
     if(method==='POST'){
      if(Object.keys(body).some(k=>k!=='motivo')||typeof body.motivo!=='string'||!body.motivo.trim()||body.motivo.length>500)throw fail(400,'MOTIVO_OBLIGATORIO','Motivo obligatorio.');

@@ -1,10 +1,11 @@
 import {randomUUID} from 'node:crypto';
+import {historicalRenewalRejectionSql} from './integration-status.mjs';
 const ready=(db,t)=>!!db.prepare("SELECT 1 FROM sqlite_master WHERE name=?").get(t);
 export function createPanelRuntime({db,transaction,auth,operations}){
  function health(){
  const database=db.health?.()||{estado:'OK',engine:'sqlite'};
  const web=ready(db,'integration_health')?db.prepare("SELECT estado,checked_ms,checked_at,latencia_ms FROM integration_health WHERE id='WEB'").get():null;
- const queue=ready(db,'integration_queue')?{pendientes:db.prepare("SELECT count(*) n FROM integration_queue WHERE estado IN('SOLICITADO','PENDIENTE','REINTENTO') OR(estado='ERROR' AND retryable=1 AND intentos<max_intentos)").get().n,errores:db.prepare("SELECT count(*) n FROM integration_queue WHERE estado='ERROR'").get().n}:{pendientes:null,errores:null};
+ const queue=ready(db,'integration_queue')?{pendientes:db.prepare("SELECT count(*) n FROM integration_queue WHERE estado IN('SOLICITADO','PENDIENTE','REINTENTO') OR(estado='ERROR' AND retryable=1 AND intentos<max_intentos)").get().n,errores:db.prepare("SELECT count(*) n FROM integration_queue q WHERE q.estado='ERROR' AND NOT "+historicalRenewalRejectionSql('q')).get().n}:{pendientes:null,errores:null};
  const outdated=!web||Date.now()-web.checked_ms>300000;
  return {estado:database.estado==='ERROR'?'ERROR':outdated||web.estado!=='ONLINE'||queue.errores?'DEGRADADO':'OK',app:'OK',db:database,web_api:outdated?'DEGRADADO':web.estado==='ONLINE'?'OK':'ERROR',web_ultima_comprobacion:web?.checked_at||null,workers:operations.config,cola:queue,fecha:new Date().toISOString()};
  }
